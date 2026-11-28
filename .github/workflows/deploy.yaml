@@ -1,0 +1,108 @@
+name: Deploy Portfolio to Homelab
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portfolio-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      DEPLOY_HOST: 100.127.55.74
+      DEPLOY_USER: ci-runner
+      DEPLOY_PATH: /var/www/shubhom.in/
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Astro
+        run: npm run build
+
+      - name: Validate build
+        run: |
+          test -s dist/index.html
+          du -sh dist/
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:portfolio-ci
+          ping: 100.127.55.74
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/ci-runner
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/ci-runner
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Verify SSH connectivity
+        run: |
+          ssh \
+            -i ~/.ssh/ci-runner \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            'whoami && test -w /var/www/shubhom.in'
+
+      - name: Deploy portfolio
+        run: |
+          rsync -avz \
+            --delete-delay \
+            --delay-updates \
+            --chmod=D755,F644 \
+            -e "ssh -i ~/.ssh/ci-runner -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes" \
+            dist/ \
+            "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH"
+
+      - name: Verify public website
+        run: |
+          curl --fail \
+            --silent \
+            --show-error \
+            --retry 5 \
+            --retry-delay 5 \
+            --max-time 30 \
+            https://shubhom.in/ \
+            -o /dev/null
+
+          echo "Portfolio deployed successfully!"
+
+      - name: Cleanup SSH credentials
+        if: always()
+        run: rm -f ~/.ssh/ci-runner
